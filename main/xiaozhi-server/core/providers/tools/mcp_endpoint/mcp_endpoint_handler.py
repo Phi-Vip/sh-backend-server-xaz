@@ -3,6 +3,8 @@
 import json
 import asyncio
 import re
+import time
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 import websockets
 from config.logger import setup_logging
 from .mcp_endpoint_client import MCPEndpointClient, MultiMCPEndpointClient
@@ -10,11 +12,52 @@ from .mcp_endpoint_client import MCPEndpointClient, MultiMCPEndpointClient
 TAG = __name__
 logger = setup_logging()
 
+# Circuit Breaker nhẹ cho MCP Endpoint offline/lỗi liên tiếp (chuẩn thương mại):
+# Tránh mỗi phiên loa kết nối mới đều mất 1.5s mở TCP tới cổng đang tắt.
+MCP_ENDPOINT_COOLDOWN_SEC = 15.0
+_endpoint_cooldowns: dict = {}
+
+
+def _normalize_endpoint_key(url: str) -> str:
+    """Chuẩn hóa URL endpoint (bỏ device_id/user_id) để theo dõi health/cooldown theo server."""
+    parts = urlsplit(url)
+    filtered_q = [
+        (k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True)
+        if k not in ("device_id", "user_id")
+    ]
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(filtered_q), ""))
+
+
+def _is_endpoint_in_cooldown(url: str) -> bool:
+    key = _normalize_endpoint_key(url)
+    deadline = _endpoint_cooldowns.get(key)
+    if deadline is None:
+        return False
+    if time.monotonic() < deadline:
+        return True
+    _endpoint_cooldowns.pop(key, None)
+    return False
+
+
+def _mark_endpoint_unhealthy(url: str, cooldown_sec: float = MCP_ENDPOINT_COOLDOWN_SEC):
+    key = _normalize_endpoint_key(url)
+    _endpoint_cooldowns[key] = time.monotonic() + cooldown_sec
+
+
+def _clear_endpoint_cooldown(url: str):
+    key = _normalize_endpoint_key(url)
+    _endpoint_cooldowns.pop(key, None)
+
+
+def reset_endpoint_cooldowns():
+    """Xóa toàn bộ trạng thái cooldown (phục vụ kiểm thử hoặc reset thủ công)."""
+    _endpoint_cooldowns.clear()
+
 
 async def _connect_single_mcp_endpoint(
     url: str, conn=None, parent_multi=None
 ) -> MCPEndpointClient:
-    """Kết nối tới một MCP endpoint URL đơn lẻ"""
+    """Kết nối tới một MCP endpoint URL đơn lẻ (độc lập, fail-fast)."""
     if not url or "你的" in url or url == "null":
         return None
 
@@ -31,16 +74,29 @@ async def _connect_single_mcp_endpoint(
             sep = "&" if "?" in url else "?"
             url = f"{url}{sep}user_id={u_id}"
 
+    if _is_endpoint_in_cooldown(url):
+        logger.bind(tag=TAG).info(
+            f"⏭️ Bỏ qua tức thì MCP endpoint đang trong cooldown {MCP_ENDPOINT_COOLDOWN_SEC}s: {_normalize_endpoint_key(url)}"
+        )
+        return None
+
+    mcp_client = None
+    t_start = time.monotonic()
     try:
-        websocket = await websockets.connect(url)
+        websocket = await websockets.connect(url, open_timeout=1.5)
 
         mcp_client = MCPEndpointClient(conn)
         mcp_client.endpoint_url = url
         mcp_client.parent_multi = parent_multi
         mcp_client.set_websocket(websocket)
 
+        # Đăng ký ngay vào parent_multi để endpoint khỏe không bị chặn bởi endpoint lỗi/chậm
+        if parent_multi is not None:
+            parent_multi.add_client(mcp_client)
+
         # 启动消息监听器
-        asyncio.create_task(_message_listener(mcp_client))
+        listener_task = asyncio.create_task(_message_listener(mcp_client))
+        mcp_client.set_listener_task(listener_task)
 
         # 发送初始化消息
         await send_mcp_endpoint_initialize(mcp_client)
@@ -51,10 +107,28 @@ async def _connect_single_mcp_endpoint(
         # 获取工具列表
         await send_mcp_endpoint_tools_list(mcp_client)
 
-        logger.bind(tag=TAG).info(f"MCP接入点连接成功: {url}")
+        # Chờ không đồng bộ đến khi nhận xong tools/list (tránh trả về trước khi tools kịp nạp)
+        tools_loaded = await mcp_client.wait_ready(timeout=2.0)
+        if not tools_loaded:
+            logger.bind(tag=TAG).warning(
+                f"MCP接入点 [{url}] 尚未在 2.0s 内返回工具列表，将在后台继续等待"
+            )
+        else:
+            _clear_endpoint_cooldown(url)
+
+        elapsed_ms = round((time.monotonic() - t_start) * 1000, 1)
+        logger.bind(tag=TAG).info(f"MCP接入点连接成功 ({elapsed_ms}ms): {url}")
         return mcp_client
 
     except Exception as e:
+        _mark_endpoint_unhealthy(url)
+        if mcp_client is not None:
+            if parent_multi is not None:
+                parent_multi.remove_client(mcp_client)
+            try:
+                await mcp_client.close()
+            except Exception:
+                pass
         logger.bind(tag=TAG).error(f"连接MCP接入点失败 [{url}]: {e}")
         return None
 
@@ -83,18 +157,28 @@ async def connect_mcp_endpoint(mcp_endpoint_url, conn=None):
         return None
 
     multi_client = MultiMCPEndpointClient(conn=conn)
-    tasks = [_connect_single_mcp_endpoint(u, conn, parent_multi=multi_client) for u in urls]
-    results = await asyncio.gather(*tasks, return_exceptions=True)
+    multi_client.begin_init()
+    # Gắn sớm lên conn để các endpoint khỏe kết nối nhanh (vd: 8005) có thể cập nhật
+    # ToolManager ngay, không bị nghẽn khi một endpoint khác đang offline/timeout.
+    if conn is not None:
+        conn.mcp_endpoint_client = multi_client
 
-    connected_count = 0
-    for r in results:
-        if isinstance(r, MCPEndpointClient):
-            multi_client.add_client(r)
-            connected_count += 1
-        elif isinstance(r, Exception):
-            logger.bind(tag=TAG).error(f"Lỗi khi kết nối MCP endpoint: {r}")
+    try:
+        tasks = [_connect_single_mcp_endpoint(u, conn, parent_multi=multi_client) for u in urls]
+        results = await asyncio.gather(*tasks, return_exceptions=True)
 
+        for r in results:
+            if isinstance(r, MCPEndpointClient):
+                multi_client.add_client(r)
+            elif isinstance(r, Exception):
+                logger.bind(tag=TAG).error(f"Lỗi khi kết nối MCP endpoint: {r}")
+    finally:
+        multi_client.finish_init()
+
+    connected_count = len(multi_client.clients)
     if connected_count == 0:
+        if conn is not None and getattr(conn, "mcp_endpoint_client", None) is multi_client:
+            conn.mcp_endpoint_client = None
         logger.bind(tag=TAG).error("Không kết nối được bất kỳ MCP endpoint nào!")
         return None
 
@@ -109,10 +193,13 @@ async def _message_listener(mcp_client: MCPEndpointClient):
             await handle_mcp_endpoint_message(mcp_client, message)
     except websockets.exceptions.ConnectionClosed:
         logger.bind(tag=TAG).info("MCP接入点连接已关闭")
+    except asyncio.CancelledError:
+        pass
     except Exception as e:
         logger.bind(tag=TAG).error(f"MCP接入点消息监听器错误: {e}")
     finally:
         await mcp_client.set_ready(False)
+        await mcp_client.reject_all_pending_calls("MCP接入点连接已关闭")
 
 
 async def handle_mcp_endpoint_message(mcp_client: MCPEndpointClient, message: str):
@@ -230,7 +317,11 @@ async def handle_mcp_endpoint_message(mcp_client: MCPEndpointClient, message: st
                         )
                     else:
                         await mcp_client.set_ready(True)
-                        if hasattr(mcp_client, "parent_multi") and mcp_client.parent_multi:
+                        if (
+                            hasattr(mcp_client, "parent_multi")
+                            and mcp_client.parent_multi
+                            and not getattr(mcp_client.parent_multi, "_initializing", False)
+                        ):
                             mcp_client.parent_multi.ready_event.set()
                         logger.bind(tag=TAG).info(
                             f"MCP接入点 [{getattr(mcp_client, 'endpoint_url', '')}] 所有工具已获取，客户端准备就绪"
@@ -259,6 +350,9 @@ async def handle_mcp_endpoint_message(mcp_client: MCPEndpointClient, message: st
         elif "method" in payload:
             method = payload["method"]
             logger.bind(tag=TAG).info(f"收到MCP接入点请求: {method}")
+            if method == "notifications/tools/list_changed":
+                logger.bind(tag=TAG).info("🔄 Nhận notifications/tools/list_changed -> Tự động làm mới tools/list")
+                await send_mcp_endpoint_tools_list(mcp_client)
 
         elif "error" in payload:
             error_data = payload["error"]

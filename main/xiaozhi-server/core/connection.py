@@ -1301,10 +1301,10 @@ class ConnectionHandler:
                 and hasattr(self, "func_handler")
         ):
             if depth == 0:
-                # 1. Chờ UnifiedToolHandler khởi tạo xong (tối đa 1.5s) để toàn bộ
+                # 1. Chờ UnifiedToolHandler khởi tạo xong (tối đa 2.5s) để toàn bộ
                 # Server MCP, MCP Endpoint (Sunhouse) và Plugins đã đăng ký đầy đủ
                 if hasattr(self.func_handler, "init_event"):
-                    self.func_handler.init_event.wait(timeout=1.5)
+                    self.func_handler.init_event.wait(timeout=2.5)
                 elif hasattr(self.func_handler, "finish_init") and not self.func_handler.finish_init:
                     wait_start = time.time()
                     while not getattr(self.func_handler, "finish_init", False) and (time.time() - wait_start < 1.0):
@@ -1323,6 +1323,8 @@ class ConnectionHandler:
                 if hasattr(self, "mcp_endpoint_client") and self.mcp_endpoint_client and not getattr(self.mcp_endpoint_client, "ready", False):
                     if hasattr(self.mcp_endpoint_client, "ready_event"):
                         self.mcp_endpoint_client.ready_event.wait(timeout=1.0)
+                    if hasattr(self.func_handler, "upload_functions_desc"):
+                        self.func_handler.upload_functions_desc()
 
                 functions = list(self.func_handler.get_functions())
                 # Luôn tiêm direct_answer ở MỌI depth để đảm bảo 100% Tools Schema bất biến,

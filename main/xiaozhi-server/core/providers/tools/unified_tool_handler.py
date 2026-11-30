@@ -135,8 +135,12 @@ class UnifiedToolHandler:
                 if mcp_endpoint_client:
                     # 将MCP接入点客户端保存到连接对象中
                     self.conn.mcp_endpoint_client = mcp_endpoint_client
+                    # Làm mới cache ToolManager ngay sau khi gán mcp_endpoint_client
+                    # để không giữ snapshot thiếu MCP endpoint do device_mcp/sub-endpoint tạo trước đó.
+                    self.tool_manager.refresh_tools()
                     self.logger.info("MCP接入点初始化成功")
                 else:
+                    self.tool_manager.refresh_tools()
                     self.logger.warning("MCP接入点初始化失败")
 
         except Exception as e:

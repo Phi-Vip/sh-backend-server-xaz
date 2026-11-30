@@ -44,7 +44,7 @@ for /f "tokens=5" %%a in ('netstat -aon ^| findstr ":3000" ^| findstr "LISTENING
 )
 
 echo.
-echo [5/6] Dung YouTube Audio Stream Relay (Port 3001)...
+echo [5/6] Dung YouTube Edge Resolver (Port 3001)...
 for /f "tokens=5" %%a in ('netstat -aon ^| findstr ":3001" ^| findstr "LISTENING"') do (
     taskkill /F /PID %%a > nul 2>&1
     echo   - Da dung tien trinh PID: %%a (Port 3001)

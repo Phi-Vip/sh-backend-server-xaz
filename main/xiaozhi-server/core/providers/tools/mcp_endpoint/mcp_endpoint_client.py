@@ -19,11 +19,13 @@ class MCPEndpointClient:
         self.name_mapping = {}
         self.ready = False
         self.ready_event = threading.Event()
+        self._async_ready_event = None
         self.call_results = {}  # To store Futures for tool call responses
         self.next_id = 1
         self.lock = asyncio.Lock()
         self._cached_available_tools = None  # Cache for get_available_tools
         self.websocket = None  # WebSocket连接
+        self._listener_task = None
         self.endpoint_url = None
         self.parent_multi = None
 
@@ -61,8 +63,26 @@ class MCPEndpointClient:
             self.ready = status
             if status:
                 self.ready_event.set()
+                if self._async_ready_event is not None:
+                    self._async_ready_event.set()
             else:
                 self.ready_event.clear()
+                if self._async_ready_event is not None:
+                    self._async_ready_event.clear()
+
+    async def wait_ready(self, timeout: float = 2.0) -> bool:
+        """Chờ không đồng bộ đến khi nhận xong danh sách tools hoặc hết timeout."""
+        async with self.lock:
+            if self.ready:
+                return True
+            if self._async_ready_event is None:
+                self._async_ready_event = asyncio.Event()
+            event = self._async_ready_event
+        try:
+            await asyncio.wait_for(event.wait(), timeout=timeout)
+            return True
+        except asyncio.TimeoutError:
+            return False
 
     async def add_tool(self, tool_data: dict):
         async with self.lock:
@@ -102,9 +122,22 @@ class MCPEndpointClient:
             if id in self.call_results:
                 self.call_results.pop(id)
 
+    async def reject_all_pending_calls(self, reason: str = "MCP endpoint connection closed"):
+        """Fail-fast: từ chối ngay mọi Future đang chờ khi kết nối WebSocket bị đóng."""
+        async with self.lock:
+            pending_ids = list(self.call_results.keys())
+            for call_id in pending_ids:
+                future = self.call_results.pop(call_id)
+                if not future.done():
+                    future.set_exception(ConnectionError(reason))
+
     def set_websocket(self, websocket):
         """设置WebSocket连接"""
         self.websocket = websocket
+
+    def set_listener_task(self, task):
+        """Lưu tham chiếu task lắng nghe để hủy sạch sẽ khi đóng kết nối."""
+        self._listener_task = task
 
     async def send_message(self, message: str):
         """发送消息到MCP接入点"""
@@ -114,10 +147,26 @@ class MCPEndpointClient:
             raise RuntimeError("WebSocket连接未建立")
 
     async def close(self):
-        """关闭WebSocket连接"""
+        """关闭WebSocket连接 và dọn sạch listener task + pending futures."""
+        await self.set_ready(False)
+        await self.reject_all_pending_calls("MCP endpoint client closed")
         if self.websocket:
-            await self.websocket.close()
-            self.websocket = None
+            try:
+                await self.websocket.close()
+            finally:
+                self.websocket = None
+        if self._listener_task and not self._listener_task.done():
+            try:
+                current_task = asyncio.current_task()
+            except RuntimeError:
+                current_task = None
+            if self._listener_task is not current_task:
+                self._listener_task.cancel()
+                try:
+                    await self._listener_task
+                except (asyncio.CancelledError, Exception):
+                    pass
+        self._listener_task = None
 
 
 class MultiMCPEndpointClient:
@@ -128,15 +177,33 @@ class MultiMCPEndpointClient:
         self.clients = []  # List[MCPEndpointClient]
         self.ready_event = threading.Event()
         self.lock = asyncio.Lock()
+        self._initializing = False
+
+    def begin_init(self):
+        """Đánh dấu đang trong pha kết nối đồng thời nhiều MCP endpoint."""
+        self._initializing = True
+        self.ready_event.clear()
+
+    def finish_init(self):
+        """Kết thúc pha kết nối nhiều MCP endpoint và mở khóa ready_event nếu có client sẵn sàng."""
+        self._initializing = False
+        if any(c.ready for c in self.clients):
+            self.ready_event.set()
 
     def add_client(self, client: MCPEndpointClient):
-        """Thêm một MCP Client vào danh sách quản lý"""
-        self.clients.append(client)
+        """Thêm một MCP Client vào danh sách quản lý (idempotent)."""
+        if client not in self.clients:
+            self.clients.append(client)
         if self.conn and not client.conn:
             client.conn = self.conn
         client.parent_multi = self
-        if client.ready:
+        if not self._initializing and client.ready:
             self.ready_event.set()
+
+    def remove_client(self, client: MCPEndpointClient):
+        """Gỡ bỏ một MCP Client lỗi khỏi danh sách quản lý."""
+        if client in self.clients:
+            self.clients.remove(client)
 
     def has_tool(self, name: str) -> bool:
         """Kiểm tra xem bất kỳ MCP server nào có công cụ này không"""
@@ -166,7 +233,7 @@ class MultiMCPEndpointClient:
 
     @property
     def ready(self) -> bool:
-        if not self.clients:
+        if self._initializing or not self.clients:
             return False
         return any(c.ready for c in self.clients)
 

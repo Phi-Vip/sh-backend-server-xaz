@@ -15,6 +15,7 @@ import logging
 import os
 import sys
 import time
+import uuid
 from typing import Any, Dict, List, Optional
 from aiohttp import web
 
@@ -417,12 +418,14 @@ def create_app() -> web.Application:
         except Exception as e_restore_all:
             logger.error(f"⚠️ [ON-STARTUP] Lỗi khôi phục Tuya Sharing sessions: {e_restore_all}")
 
-        # Đồng bộ một lần duy nhất khi khởi động server
+        # Đồng bộ một lần duy nhất khi khởi động server (tránh OpenAPI purge nhầm thiết bị Tuya Sharing đã khôi phục)
         if tuya_client:
             from sync.device_syncer import sync_tuya_devices
-            logger.info("🔄 [ON-STARTUP] Đang đồng bộ danh mục thiết bị từ Tuya Cloud khi khởi động...")
+            from clients.tuya_sharing_manager import sharing_manager
             sync_user = default_dal.resolve_user_id(None)
-            asyncio.create_task(sync_tuya_devices(dal=default_dal, tuya_client=tuya_client, user_id=sync_user))
+            if not sharing_manager.get_manager(sync_user, dal=default_dal):
+                logger.info("🔄 [ON-STARTUP] Đang đồng bộ danh mục thiết bị từ Tuya Cloud khi khởi động...")
+                asyncio.create_task(sync_tuya_devices(dal=default_dal, tuya_client=tuya_client, user_id=sync_user))
 
     async def on_cleanup(application):
         await session_mgr.stop()

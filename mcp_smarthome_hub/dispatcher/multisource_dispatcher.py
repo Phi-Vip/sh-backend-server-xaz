@@ -201,10 +201,44 @@ class MultiSourceDispatcher:
 
         if sharing_mgr and device_id in sharing_mgr.device_map:
             if action == "query_status":
-                dev = sharing_mgr.device_map.get(device_id)
-                status_map = getattr(dev, "status", {}) or {}
-                if not status_map and isinstance(raw_schema, dict):
-                    status_map = raw_schema.get("status", {}) or {}
+                live_res = await sharing_manager.async_get_device_status(
+                    user_id,
+                    device_id,
+                    self.dal,
+                )
+                if isinstance(live_res, dict):
+                    if not live_res.get("success"):
+                        return {
+                            "success": False,
+                            "platform": "tuya_sharing",
+                            "device_id": device_id,
+                            "device_name": device_name,
+                            "action": "query_status",
+                            "error": live_res.get("error", "CLOUD_QUERY_FAILED"),
+                            "message": (
+                                f"Không thể lấy trạng thái thực tế của {device_name} từ máy chủ Tuya lúc này, "
+                                "bạn thử kiểm tra lại kết nối và hỏi lại sau nhé."
+                            ),
+                        }
+                    if live_res.get("online") is False:
+                        return {
+                            "success": True,
+                            "platform": "tuya_sharing",
+                            "device_id": device_id,
+                            "device_name": device_name,
+                            "action": "query_status",
+                            "online": False,
+                            "status": live_res.get("status") or {},
+                            "message": f"{device_name} hiện đang ngoại tuyến (mất kết nối nguồn hoặc Wi-Fi).",
+                        }
+                    status_map = live_res.get("status") or {}
+                else:
+                    # Fallback duy nhất khi client API là mock chưa cấu hình trong unit test cũ
+                    dev = sharing_mgr.device_map.get(device_id)
+                    status_map = getattr(dev, "status", {}) or {}
+                    if not status_map and isinstance(raw_schema, dict):
+                        status_map = raw_schema.get("status", {}) or {}
+
                 msg = self._generate_status_vietnamese_reply(
                     device_name=device_name,
                     category=category,

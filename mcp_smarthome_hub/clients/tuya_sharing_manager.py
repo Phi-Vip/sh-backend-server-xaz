@@ -373,6 +373,159 @@ class TuyaSharingManager:
         logger.info(f"🔌 [TUYA SHARING UNLINK] Đã hủy liên kết tài khoản Tuya cho [{resolved_uid}]: {result}")
         return result
 
+    @staticmethod
+    def _parse_cloud_detail_response(res: Any, device_id: str) -> Optional[Dict[str, Any]]:
+        """Phân tích JSON phản hồi từ endpoint /v1.0/m/life/ha/devices/detail."""
+        # Cho phép tương thích ngược nếu customer_api là MagicMock chưa cấu hình trong unit test cũ
+        if not isinstance(res, dict):
+            return None
+
+        if not res.get("success"):
+            err_msg = res.get("msg") or str(res.get("code") or "CLOUD_ERROR")
+            logger.warning(f"⚠️ [TUYA SHARING STATUS] Tuya Cloud từ chối lấy trạng thái [{device_id}]: {err_msg}")
+            return {"success": False, "error": err_msg}
+
+        items = res.get("result") or []
+        target = next((d for d in items if isinstance(d, dict) and d.get("id") == device_id), None)
+        if target is None and items and isinstance(items[0], dict):
+            target = items[0]
+        if target is None:
+            logger.warning(f"⚠️ [TUYA SHARING STATUS] Không tìm thấy thiết bị [{device_id}] trong phản hồi Cloud.")
+            return {"success": False, "error": "DEVICE_NOT_FOUND"}
+
+        raw_status = target.get("status")
+        status_map: Dict[str, Any] = {}
+        if isinstance(raw_status, list):
+            for item in raw_status:
+                if isinstance(item, dict) and "code" in item and "value" in item:
+                    status_map[item["code"]] = item["value"]
+        elif isinstance(raw_status, dict):
+            status_map = dict(raw_status)
+
+        return {
+            "success": True,
+            "device_id": device_id,
+            "name": target.get("name", device_id),
+            "category": target.get("category", ""),
+            "online": bool(target.get("online", True)),
+            "status": status_map,
+        }
+
+    def _sync_verified_status_to_cache(
+        self,
+        manager: tuya_sharing.Manager,
+        resolved_uid: str,
+        device_id: str,
+        parsed: Dict[str, Any],
+        active_dal: SmartHomeDAL,
+    ) -> Dict[str, Any]:
+        """Chỉ đồng bộ RAM & CSDL từ trạng thái thực đã xác nhận bởi Tuya Cloud."""
+        status_map = parsed["status"]
+        online = parsed["online"]
+
+        if device_id in getattr(manager, "device_map", {}):
+            dev = manager.device_map[device_id]
+            dev.status = status_map
+            dev.online = online
+
+        try:
+            db_dev = active_dal.get_device(device_id)
+            if db_dev:
+                raw_schema = db_dev.get("raw_schema")
+                if not isinstance(raw_schema, dict):
+                    raw_schema = {}
+                updated_schema = dict(raw_schema)
+                updated_schema["status"] = status_map
+                active_dal.upsert_device(
+                    device_id=device_id,
+                    user_id=db_dev.get("user_id") or resolved_uid,
+                    device_name=db_dev.get("device_name") or parsed.get("name", device_id),
+                    category=db_dev.get("category") or parsed.get("category", ""),
+                    platform_type=db_dev.get("platform_type") or PlatformType.TUYA_EXTERNAL_SMARTLIFE,
+                    local_key=db_dev.get("local_key"),
+                    is_online=online,
+                    raw_schema=updated_schema,
+                )
+        except Exception as e_db:
+            logger.warning(f"⚠️ [TUYA SHARING STATUS] Không thể cập nhật status vào CSDL cho [{device_id}]: {e_db}")
+
+        logger.info(
+            f"📡 [TUYA SHARING STATUS] Đã lấy trạng thái thực từ Cloud cho [{device_id}] "
+            f"(online={online}, dps={len(status_map)})"
+        )
+        return {
+            "success": True,
+            "device_id": device_id,
+            "online": online,
+            "status": status_map,
+        }
+
+    def _prepare_status_manager(
+        self,
+        user_id: str,
+        dal: Optional[SmartHomeDAL] = None,
+    ) -> Optional[tuple[SmartHomeDAL, str, tuya_sharing.Manager]]:
+        """Phân giải user_id, lấy manager và đảm bảo token còn hạn trước khi gọi Cloud."""
+        active_dal = dal or default_dal
+        resolved_uid = active_dal.resolve_user_id(user_id)
+        manager = self.get_manager(resolved_uid, dal=active_dal) or self.get_manager(user_id, dal=active_dal)
+        if not manager or not hasattr(manager, "customer_api"):
+            return None
+        self.check_and_refresh_token(resolved_uid, dal=active_dal)
+        return active_dal, resolved_uid, manager
+
+    def get_device_status(
+        self,
+        user_id: str,
+        device_id: str,
+        dal: Optional[SmartHomeDAL] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Truy vấn trạng thái thời gian thực của 1 thiết bị trực tiếp từ Tuya Sharing Cloud (sync)."""
+        prepared = self._prepare_status_manager(user_id, dal=dal)
+        if not prepared:
+            return None
+        active_dal, resolved_uid, manager = prepared
+
+        try:
+            res = manager.customer_api.get("/v1.0/m/life/ha/devices/detail", {"devIds": device_id})
+        except Exception as e:
+            logger.error(f"❌ [TUYA SHARING STATUS] Lỗi kết nối khi lấy trạng thái [{device_id}]: {e}")
+            return {"success": False, "error": str(e)}
+
+        parsed = self._parse_cloud_detail_response(res, device_id)
+        if not parsed or not parsed.get("success"):
+            return parsed
+        return self._sync_verified_status_to_cache(manager, resolved_uid, device_id, parsed, active_dal)
+
+    async def async_get_device_status(
+        self,
+        user_id: str,
+        device_id: str,
+        dal: Optional[SmartHomeDAL] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Truy vấn trạng thái thời gian thực từ Tuya Cloud mà không chặn event loop hoặc đụng SQLite sai thread."""
+        import asyncio
+
+        prepared = self._prepare_status_manager(user_id, dal=dal)
+        if not prepared:
+            return None
+        active_dal, resolved_uid, manager = prepared
+
+        try:
+            res = await asyncio.to_thread(
+                manager.customer_api.get,
+                "/v1.0/m/life/ha/devices/detail",
+                {"devIds": device_id},
+            )
+        except Exception as e:
+            logger.error(f"❌ [TUYA SHARING STATUS] Lỗi kết nối khi lấy trạng thái [{device_id}]: {e}")
+            return {"success": False, "error": str(e)}
+
+        parsed = self._parse_cloud_detail_response(res, device_id)
+        if not parsed or not parsed.get("success"):
+            return parsed
+        return self._sync_verified_status_to_cache(manager, resolved_uid, device_id, parsed, active_dal)
+
     def send_commands(
         self,
         user_id: str,

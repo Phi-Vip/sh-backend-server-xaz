@@ -1,6 +1,6 @@
 @echo off
 chcp 65001 > nul
-title Sunhouse Audio Stream Relay va Ngrok Tunnel [Port 3001]
+title YouTube Edge Resolver va Ngrok Tunnel [Port 3001]
 color 0A
 setlocal
 
@@ -19,7 +19,7 @@ if "%NGROK_EXE%"=="" if exist "%~dp0..\tools\ngrok.exe" set "NGROK_EXE=%~dp0..\t
 if "%NGROK_EXE%"=="" if exist "E:\ESP_Arduino_VSCode\Xiaozhi_Project\xiaozhi-esp32-main\tools\ngrok.exe" set "NGROK_EXE=E:\ESP_Arduino_VSCode\Xiaozhi_Project\xiaozhi-esp32-main\tools\ngrok.exe"
 
 echo ====================================================================
-echo   KHOI DONG DICH VU PHAT NHAC YOUTUBE [RELAY + NGROK TUNNEL]
+echo   KHOI DONG YOUTUBE EDGE RESOLVER - SEARCH + DIRECT-URL [PORT 3001]
 echo   Domain: https://unstuffed-dingo-barley.ngrok-free.dev
 echo ====================================================================
 echo.
@@ -36,12 +36,12 @@ if %errorlevel% neq 0 (
         pause
         exit /b 1
     )
-    echo [1/2] Dang khoi dong Audio Stream Relay tren port 3001...
+    echo [1/2] Dang khoi dong YouTube Edge Resolver - Search + Direct-URL tren port 3001...
     echo       Thu muc: %RELAY_DIR%
-    start "XiaoZhi Audio Stream Relay [Port 3001]" /D "%RELAY_DIR%" cmd /k node server.js
+    start "YouTube Edge Resolver - Search + Direct-URL [Port 3001]" /D "%RELAY_DIR%" cmd /k "powershell -NoProfile -EncodedCommand JABzAGkAZwA9ACcAWwBEAGwAbABJAG0AcABvAHIAdAAoACIAawBlAHIAbgBlAGwAMwAyAC4AZABsAGwAIgApAF0AcAB1AGIAbABpAGMAIABzAHQAYQB0AGkAYwAgAGUAeAB0AGUAcgBuACAASQBuAHQAUAB0AHIAIABHAGUAdABTAHQAZABIAGEAbgBkAGwAZQAoAGkAbgB0ACAAaAApADsAWwBEAGwAbABJAG0AcABvAHIAdAAoACIAawBlAHIAbgBlAGwAMwAyAC4AZABsAGwAIgApAF0AcAB1AGIAbABpAGMAIABzAHQAYQB0AGkAYwAgAGUAeAB0AGUAcgBuACAAYgBvAG8AbAAgAEcAZQB0AEMAbwBuAHMAbwBsAGUATQBvAGQAZQAoAEkAbgB0AFAAdAByACAAaAAsAG8AdQB0ACAAdQBpAG4AdAAgAG0AKQA7AFsARABsAGwASQBtAHAAbwByAHQAKAAiAGsAZQByAG4AZQBsADMAMgAuAGQAbABsACIAKQBdAHAAdQBiAGwAaQBjACAAcwB0AGEAdABpAGMAIABlAHgAdABlAHIAbgAgAGIAbwBvAGwAIABTAGUAdABDAG8AbgBzAG8AbABlAE0AbwBkAGUAKABJAG4AdABQAHQAcgAgAGgALAB1AGkAbgB0ACAAbQApADsAJwA7ACQAdAA9AEEAZABkAC0AVAB5AHAAZQAgAC0ATQBlAG0AYgBlAHIARABlAGYAaQBuAGkAdABpAG8AbgAgACQAcwBpAGcAIAAtAE4AYQBtAGUAIABDAG8AbgBVAHQAaQBsACAALQBQAGEAcwBzAFQAaAByAHUAOwAkAGgAPQAkAHQAOgA6AEcAZQB0AFMAdABkAEgAYQBuAGQAbABlACgALQAxADAAKQA7ACQAbQA9ADAAOwBpAGYAKAAkAHQAOgA6AEcAZQB0AEMAbwBuAHMAbwBsAGUATQBvAGQAZQAoACQAaAAsAFsAcgBlAGYAXQAkAG0AKQApAHsAJABuAHUAbABsAD0AJAB0ADoAOgBTAGUAdABDAG8AbgBzAG8AbABlAE0AbwBkAGUAKAAkAGgALAAoACgAJABtACAALQBiAGEAbgBkACAAKAAtAGIAbgBvAHQAIAAwAHgAMAAwADYAMAApACkAIAAtAGIAbwByACAAMAB4ADAAMAA4ADAAKQApAH0A 2>nul & node server.js"
     ping 127.0.0.1 -n 3 >nul
 ) else (
-    echo [1/2] Audio Stream Relay [Port 3001] da dang hoat dong san.
+    echo [1/2] YouTube Edge Resolver [Port 3001] da dang hoat dong san.
 )
 
 if "%NGROK_EXE%"=="" (

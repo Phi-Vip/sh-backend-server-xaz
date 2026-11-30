@@ -330,3 +330,94 @@ async def test_set_timer_control_on_tuya_sharing_device(test_dal):
         assert res_timer["success"] is True
         assert res_timer["commands"] == [{"code": "countdown_1", "value": 600}]
         mock_send.assert_called_with(user_id, "dev_light_01", [{"code": "countdown_1", "value": 600}])
+
+
+@pytest.mark.asyncio
+async def test_query_status_fetches_live_cloud_overriding_stale_cache(test_dal):
+    """Kiểm thử query_status luôn lấy trạng thái thực từ Tuya Cloud, không đọc cache 0% bị đóng băng."""
+    user_id = "user_test_phi"
+    test_dal.upsert_device(
+        device_id="a35659510a8ab65ba6mcco",
+        user_id=user_id,
+        device_name="Đèn phòng khách",
+        category="dj",
+        platform_type=PlatformType.TUYA_EXTERNAL_SMARTLIFE,
+        raw_schema={
+            "category": "dj",
+            "functions": [
+                {"code": "switch_led", "type": "Boolean", "values": "{}"},
+                {"code": "bright_value_v2", "type": "Integer", "values": '{"min":10,"max":1000,"scale":0,"step":1}'},
+                {"code": "temp_value_v2", "type": "Integer", "values": '{"min":0,"max":1000,"scale":0,"step":1}'},
+            ],
+            "status": {"switch_led": True, "bright_value_v2": 10, "temp_value_v2": 0},
+        },
+    )
+
+    from clients.tuya_sharing_manager import sharing_manager
+
+    mock_sharing_mgr = MagicMock()
+    mock_dev = MagicMock()
+    # Cache RAM bị đóng băng ở mức cũ 0%
+    mock_dev.status = {"switch_led": True, "bright_value_v2": 10, "temp_value_v2": 0}
+    mock_dev.online = True
+    mock_sharing_mgr.device_map = {"a35659510a8ab65ba6mcco": mock_dev}
+    mock_sharing_mgr.customer_api.get.return_value = {
+        "success": True,
+        "result": [
+            {
+                "id": "a35659510a8ab65ba6mcco",
+                "name": "Đèn phòng khách",
+                "category": "dj",
+                "online": True,
+                "status": [
+                    {"code": "switch_led", "value": True},
+                    {"code": "bright_value_v2", "value": 109},
+                    {"code": "temp_value_v2", "value": 150},
+                ],
+            }
+        ],
+    }
+
+    dispatcher = MultiSourceDispatcher(dal_instance=test_dal)
+
+    with patch.object(sharing_manager, "get_manager", return_value=mock_sharing_mgr), \
+         patch.object(sharing_manager, "check_and_refresh_token", return_value=True):
+        # 1. Lấy trạng thái thực từ Cloud phải trả về 10% sáng, 15% màu
+        res = await dispatcher.dispatch_command(
+            user_id=user_id,
+            device_query="Đèn phòng khách",
+            action="query_status",
+        )
+        assert res["success"] is True
+        assert "độ sáng 10%" in res["message"]
+        assert "nhiệt độ màu 15%" in res["message"]
+        assert mock_dev.status["bright_value_v2"] == 109
+        assert mock_dev.status["temp_value_v2"] == 150
+        mock_sharing_mgr.customer_api.get.assert_called_once_with(
+            "/v1.0/m/life/ha/devices/detail",
+            {"devIds": "a35659510a8ab65ba6mcco"},
+        )
+
+        # 2. Cloud báo thiết bị mất mạng -> không báo bật ảo
+        mock_sharing_mgr.customer_api.get.return_value = {
+            "success": True,
+            "result": [{"id": "a35659510a8ab65ba6mcco", "online": False, "status": [{"code": "switch_led", "value": True}]}],
+        }
+        res_offline = await dispatcher.dispatch_command(
+            user_id=user_id,
+            device_query="Đèn phòng khách",
+            action="query_status",
+        )
+        assert res_offline["success"] is True
+        assert res_offline["online"] is False
+        assert "ngoại tuyến" in res_offline["message"]
+
+        # 3. Cloud lỗi API -> trả lỗi trung thực, KHÔNG báo láo trạng thái cũ
+        mock_sharing_mgr.customer_api.get.return_value = {"success": False, "code": 1010, "msg": "token invalid"}
+        res_err = await dispatcher.dispatch_command(
+            user_id=user_id,
+            device_query="Đèn phòng khách",
+            action="query_status",
+        )
+        assert res_err["success"] is False
+        assert "Không thể lấy trạng thái thực tế" in res_err["message"]
