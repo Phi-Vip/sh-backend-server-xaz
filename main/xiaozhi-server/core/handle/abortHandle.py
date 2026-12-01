@@ -11,6 +11,9 @@ async def handleAbortMessage(conn: "ConnectionHandler"):
     # 设置成打断状态，会自动打断llm、tts任务
     conn.close_after_chat = False
     conn.client_abort = True
+    cancel_fn = getattr(conn, "cancel_active_turn", None)
+    if callable(cancel_fn):
+        cancel_fn()
     if getattr(conn, "is_playing_music", False):
         conn.is_playing_music = False
         conn.logger.bind(tag=TAG).info("[MEDIA ABORT] ⏹️ Nhận abort -> Hủy cờ is_playing_music (nhạc/đài)")

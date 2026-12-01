@@ -37,6 +37,13 @@ for /f "tokens=5" %%a in ('netstat -aon ^| findstr ":8005" ^| findstr "LISTENING
 )
 
 echo.
+echo [4/7] Dung Market & News MCP Hub Server (Port 8006)...
+for /f "tokens=5" %%a in ('netstat -aon ^| findstr ":8006" ^| findstr "LISTENING"') do (
+    taskkill /F /PID %%a > nul 2>&1
+    echo   - Da dung tien trinh PID: %%a (Port 8006)
+)
+
+echo.
 echo [4/6] Dung Music Resolver Gateway (Port 3000)...
 for /f "tokens=5" %%a in ('netstat -aon ^| findstr ":3000" ^| findstr "LISTENING"') do (
     taskkill /F /PID %%a > nul 2>&1

@@ -1,5 +1,6 @@
 import json
 import time
+import queue
 import asyncio
 import opuslib_next
 from typing import TYPE_CHECKING
@@ -328,11 +329,44 @@ async def send_tts_message(conn: "ConnectionHandler", state, text=None):
     await conn.websocket.send(json.dumps(message))
 
 
+def drain_half_duplex_asr_backlog(conn: "ConnectionHandler") -> int:
+    """Xả backlog ASR tồn đọng khi thiết bị chuyển sang speaking ở chế độ nửa song công."""
+    if (
+        getattr(conn, "client_aec", False) is True
+        or getattr(conn, "client_listen_mode", "auto") == "realtime"
+    ):
+        return 0
+
+    conn.client_is_listening = False
+    drained = 0
+    q = getattr(conn, "asr_audio_queue", None)
+    if isinstance(q, queue.Queue):
+        while True:
+            try:
+                q.get_nowait()
+                drained += 1
+            except queue.Empty:
+                break
+
+    if isinstance(getattr(conn, "asr_audio", None), list) and callable(
+        getattr(conn, "reset_audio_states", None)
+    ):
+        conn.reset_audio_states()
+
+    if drained > 0 and hasattr(conn, "logger"):
+        conn.logger.bind(tag=TAG).info(
+            f"[ASR BACKLOG DRAIN] 🧹 Đã xả {drained} gói audio tồn trước khi sang speaking"
+        )
+    return drained
+
+
 async def send_stt_message(conn: "ConnectionHandler", text):
     """发送 STT 状态消息"""
     end_prompt_str = conn.config.get("end_prompt", {}).get("prompt")
     if end_prompt_str and end_prompt_str == text:
         await send_tts_message(conn, "start")
+        conn.client_is_speaking = True
+        drain_half_duplex_asr_backlog(conn)
         return
 
     # 解析JSON格式，提取实际的用户说话内容
@@ -357,6 +391,7 @@ async def send_stt_message(conn: "ConnectionHandler", text):
     await send_tts_message(conn, "start")
     # 发送start消息后客户端状态会处于说话中状态，同步服务端状态
     conn.client_is_speaking = True
+    drain_half_duplex_asr_backlog(conn)
 
 
 async def send_display_message(conn: "ConnectionHandler", text):

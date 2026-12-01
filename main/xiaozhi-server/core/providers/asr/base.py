@@ -15,6 +15,7 @@ from abc import ABC, abstractmethod
 from config.logger import setup_logging
 from core.providers.asr.dto.dto import InterfaceType
 from core.handle.receiveAudioHandle import startToChat
+from core.handle.sendAudioHandle import drain_half_duplex_asr_backlog
 from core.handle.reportHandle import enqueue_asr_report
 from core.utils.util import remove_punctuation_and_length
 from core.utils.asr_filter import check_asr_text_validity
@@ -102,6 +103,8 @@ class ASRProviderBase(ABC):
                         f"[ASR CALL] 🚀 Gửi {duration_sec:.2f}s âm thanh lên {conn.asr.__class__.__name__} nhận diện..."
                     )
                     await self.handle_voice_stop(conn, [pcm_bytes])
+                    if getattr(conn, "client_is_speaking", False) is True:
+                        drain_half_duplex_asr_backlog(conn)
                 else:
                     logger.bind(tag=TAG).warning(
                         f"[ASR DROP] ⚠️ Buffer quá ngắn ({duration_sec:.2f}s < 0.48s), bỏ qua không gọi ASR"

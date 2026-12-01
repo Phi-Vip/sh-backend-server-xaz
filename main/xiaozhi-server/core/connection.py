@@ -191,6 +191,11 @@ class ConnectionHandler:
 
         # tts相关变量
         self.sentence_id = None
+        # Đồng bộ vòng đời Turn hội thoại & bảo vệ ghi Dialogue / TTS queue
+        self._turn_lock = threading.RLock()
+        self._dialogue_lock = threading.RLock()
+        self._turn_generation = 0
+        self._active_turn_cancel_event = None
         # 处理TTS响应没有文本返回
         self.tts_MessageText = ""
 
@@ -1250,31 +1255,108 @@ class ConnectionHandler:
         # 更新系统prompt至上下文
         self.dialogue.update_system_message(self.prompt)
 
-    def chat(self, query, depth=0):
-        # 保存当前任务的sentence_id到局部变量，避免被新任务覆盖
-        current_sentence_id = None
+    def _ensure_turn_sync_primitives(self):
+        """Khởi tạo an toàn các lock/event cho vòng đời Turn (hỗ trợ cả object tạo qua __new__)."""
+        if getattr(self, "_turn_lock", None) is None:
+            self._turn_lock = threading.RLock()
+        if getattr(self, "_dialogue_lock", None) is None:
+            self._dialogue_lock = threading.RLock()
+        if not hasattr(self, "_turn_generation"):
+            self._turn_generation = 0
+        if not hasattr(self, "_active_turn_cancel_event"):
+            self._active_turn_cancel_event = None
+
+    def begin_new_turn(self, sentence_id=None):
+        """Bắt đầu Turn mới, đồng thời vô hiệu hóa Turn cũ nếu còn chạy nền."""
+        self._ensure_turn_sync_primitives()
+        with self._turn_lock:
+            if self._active_turn_cancel_event is not None:
+                self._active_turn_cancel_event.set()
+            self._turn_generation += 1
+            turn_sentence_id = sentence_id or str(uuid.uuid4().hex)
+            cancel_event = threading.Event()
+            self.sentence_id = turn_sentence_id
+            self._active_turn_cancel_event = cancel_event
+            return turn_sentence_id, cancel_event
+
+    def cancel_active_turn(self):
+        """Hủy triệt để Turn đang chạy và xóa sentence_id hiện hành."""
+        self._ensure_turn_sync_primitives()
+        with self._turn_lock:
+            self._turn_generation += 1
+            if self._active_turn_cancel_event is not None:
+                self._active_turn_cancel_event.set()
+            self.sentence_id = None
+
+    def is_turn_cancelled(self, turn_sentence_id=None, cancel_event=None):
+        """Kiểm tra Turn hiện tại đã bị hủy hoặc bị thay thế bởi Turn mới hay chưa."""
+        if getattr(self, "stop_event", None) is not None and self.stop_event.is_set():
+            return True
+        if getattr(self, "client_abort", False) is True:
+            return True
+        if cancel_event is not None and cancel_event.is_set():
+            return True
+        if turn_sentence_id is not None and self.sentence_id != turn_sentence_id:
+            return True
+        return False
+
+    def _emit_tts_dto(self, dto, turn_sentence_id=None, cancel_event=None):
+        """Đẩy gói TTS vào hàng đợi nguyên tử dưới khóa Turn nếu Turn chưa bị hủy."""
+        self._ensure_turn_sync_primitives()
+        with self._turn_lock:
+            if self.is_turn_cancelled(turn_sentence_id, cancel_event):
+                return False
+            if self.tts and getattr(self.tts, "tts_text_queue", None) is not None:
+                self.tts.tts_text_queue.put(dto)
+            return True
+
+    def _append_dialogue(self, message, turn_sentence_id=None, cancel_event=None):
+        """Ghi lịch sử hội thoại nguyên tử nếu Turn chưa bị hủy."""
+        self._ensure_turn_sync_primitives()
+        with self._turn_lock:
+            if self.is_turn_cancelled(turn_sentence_id, cancel_event):
+                return False
+            with self._dialogue_lock:
+                self.dialogue.put(message)
+                return True
+
+    def chat(self, query, depth=0, sentence_id=None, cancel_event=None):
+        # Lưu sentence_id & cancel_event bất biến cho toàn bộ vòng đời Turn (kể cả khi đệ quy depth > 0)
+        current_sentence_id = sentence_id
 
         if query is not None:
             self.logger.bind(tag=TAG).info(f"大模型收到用户消息: {query}")
 
         # 为最顶层时新建会话ID和发送FIRST请求
         if depth == 0:
-            current_sentence_id = str(uuid.uuid4().hex)
-            self.sentence_id = current_sentence_id  # 更新共享属性
+            current_sentence_id, cancel_event = self.begin_new_turn(sentence_id=sentence_id)
             # Kỹ thuật User Tail Injection: Đưa timestamp [HH:MM] vào đuôi payload để bảo toàn Prompt Cache
             time_prefix = datetime.now().strftime("[%H:%M] ")
             user_content = f"{time_prefix}{query}" if query else query
-            self.dialogue.put(Message(role="user", content=user_content))
-            self.tts.tts_text_queue.put(
+            if not self._append_dialogue(
+                Message(role="user", content=user_content),
+                turn_sentence_id=current_sentence_id,
+                cancel_event=cancel_event,
+            ):
+                return False
+            if not self._emit_tts_dto(
                 TTSMessageDTO(
                     sentence_id=current_sentence_id,
                     sentence_type=SentenceType.FIRST,
                     content_type=ContentType.ACTION,
-                )
-            )
+                ),
+                turn_sentence_id=current_sentence_id,
+                cancel_event=cancel_event,
+            ):
+                return False
         else:
-            # 递归调用时，使用当前的sentence_id
-            current_sentence_id = self.sentence_id
+            # Khi đệ quy từ tool call, giữ nguyên sentence_id & cancel_event đã truyền xuống
+            if current_sentence_id is None:
+                current_sentence_id = self.sentence_id
+            if cancel_event is None:
+                cancel_event = getattr(self, "_active_turn_cancel_event", None)
+            if self.is_turn_cancelled(current_sentence_id, cancel_event):
+                return False
 
         # 设置最大递归深度，避免无限循环，可根据实际需求调整
         MAX_DEPTH = 5
@@ -1286,12 +1368,15 @@ class ConnectionHandler:
             )
             force_final_answer = True
             # 添加系统指令，要求 LLM 基于现有信息回答
-            self.dialogue.put(
+            if not self._append_dialogue(
                 Message(
                     role="user",
                     content="[系统提示] 已达到最大工具调用次数限制，请你基于目前已经获取的所有信息，直接给出最终答案。不要再尝试调用任何工具。",
-                )
-            )
+                ),
+                turn_sentence_id=current_sentence_id,
+                cancel_event=cancel_event,
+            ):
+                return False
 
         # Define intent functions
         functions = None
@@ -1382,6 +1467,15 @@ class ConnectionHandler:
                 memory_str = getattr(self, "_current_turn_memory_str", None)
                 speaker_for_system = getattr(self, "_current_turn_speaker_for_system", None)
 
+            if self.is_turn_cancelled(current_sentence_id, cancel_event):
+                return False
+
+            self._ensure_turn_sync_primitives()
+            with self._dialogue_lock:
+                dialogue_snapshot = self.dialogue.get_llm_dialogue_with_memory(
+                    memory_str, self.config.get("voiceprint", {}), speaker_for_system
+                )
+
             extra_kwargs = {}
             if force_final_answer:
                 extra_kwargs["tool_choice"] = "none"
@@ -1391,26 +1485,20 @@ class ConnectionHandler:
                 try:
                     llm_responses = self.llm.response_with_functions(
                         self.session_id,
-                        self.dialogue.get_llm_dialogue_with_memory(
-                            memory_str, self.config.get("voiceprint", {}), speaker_for_system
-                        ),
+                        dialogue_snapshot,
                         functions=functions,
                         **extra_kwargs,
                     )
                 except TypeError:
                     llm_responses = self.llm.response_with_functions(
                         self.session_id,
-                        self.dialogue.get_llm_dialogue_with_memory(
-                            memory_str, self.config.get("voiceprint", {}), speaker_for_system
-                        ),
+                        dialogue_snapshot,
                         functions=functions,
                     )
             else:
                 llm_responses = self.llm.response(
                     self.session_id,
-                    self.dialogue.get_llm_dialogue_with_memory(
-                        memory_str, self.config.get("voiceprint", {}), speaker_for_system
-                    ),
+                    dialogue_snapshot,
                 )
         except Exception as e:
             self.logger.bind(tag=TAG).error(f"LLM 处理出错 {query}: {e}")
@@ -1422,9 +1510,11 @@ class ConnectionHandler:
         tool_calls_list = []  # 格式: [{"id": "", "name": "", "arguments": ""}]
         content_arguments = ""
         emotion_flag = True
+        turn_cancelled = False
         try:
             for response in llm_responses:
-                if self.client_abort:
+                if self.is_turn_cancelled(current_sentence_id, cancel_event):
+                    turn_cancelled = True
                     break
                 if self.intent_type == "function_call" and functions is not None:
                     content, tools_call = response
@@ -1453,18 +1543,26 @@ class ConnectionHandler:
                                 safe_end = max(sent_len, len(da_text) - _DA_STREAM_BUFFER)
                                 if safe_end > sent_len:
                                     new_part = da_text[sent_len:safe_end]
-                                    # 清理 delta 中可能泄漏的 JSON 闭合垃圾
-                                    new_part = self._clean_response_garbage(new_part)
+                                    # 清理 delta 中可能泄漏的 JSON 闭合垃圾 (giữ nguyên khoảng trắng cuối chunk khi đang stream)
+                                    new_part = self._clean_response_garbage(
+                                        new_part, strip_trailing_whitespace=False
+                                    )
                                     if new_part:
                                         tc["_da_sent"] = safe_end
-                                        self.tts.tts_text_queue.put(
+                                        if not self._emit_tts_dto(
                                             TTSMessageDTO(
                                                 sentence_id=current_sentence_id,
                                                 sentence_type=SentenceType.MIDDLE,
                                                 content_type=ContentType.TEXT,
                                                 content_detail=new_part,
-                                            )
-                                        )
+                                            ),
+                                            turn_sentence_id=current_sentence_id,
+                                            cancel_event=cancel_event,
+                                        ):
+                                            turn_cancelled = True
+                                            break
+                    if turn_cancelled:
+                        break
                 else:
                     content = response
 
@@ -1480,33 +1578,48 @@ class ConnectionHandler:
                 if content is not None and len(content) > 0:
                     if not tool_call_flag:
                         response_message.append(content)
-                        self.tts.tts_text_queue.put(
+                        if not self._emit_tts_dto(
                             TTSMessageDTO(
                                 sentence_id=current_sentence_id,
                                 sentence_type=SentenceType.MIDDLE,
                                 content_type=ContentType.TEXT,
                                 content_detail=content,
-                            )
-                        )
+                            ),
+                            turn_sentence_id=current_sentence_id,
+                            cancel_event=cancel_event,
+                        ):
+                            turn_cancelled = True
+                            break
         except Exception as e:
             self.logger.bind(tag=TAG).error(f"LLM stream processing error: {e}")
-            self.tts.tts_text_queue.put(
-                TTSMessageDTO(
-                    sentence_id=current_sentence_id,
-                    sentence_type=SentenceType.MIDDLE,
-                    content_type=ContentType.TEXT,
-                    content_detail=get_system_error_response(self.config),
-                )
-            )
-            if depth == 0:
-                self.tts.tts_text_queue.put(
+            if not self.is_turn_cancelled(current_sentence_id, cancel_event):
+                self._emit_tts_dto(
                     TTSMessageDTO(
                         sentence_id=current_sentence_id,
-                        sentence_type=SentenceType.LAST,
-                        content_type=ContentType.ACTION,
-                    )
+                        sentence_type=SentenceType.MIDDLE,
+                        content_type=ContentType.TEXT,
+                        content_detail=get_system_error_response(self.config),
+                    ),
+                    turn_sentence_id=current_sentence_id,
+                    cancel_event=cancel_event,
                 )
-            return
+                if depth == 0:
+                    self._emit_tts_dto(
+                        TTSMessageDTO(
+                            sentence_id=current_sentence_id,
+                            sentence_type=SentenceType.LAST,
+                            content_type=ContentType.ACTION,
+                        ),
+                        turn_sentence_id=current_sentence_id,
+                        cancel_event=cancel_event,
+                    )
+            return False
+
+        if turn_cancelled or self.is_turn_cancelled(current_sentence_id, cancel_event):
+            self.logger.bind(tag=TAG).info(
+                f"[TURN CANCELLED] 🛑 Dừng luồng LLM cũ trước khi xử lý tool/dialogue (sentence_id={current_sentence_id})"
+            )
+            return False
         # 处理function call
         if tool_call_flag:
             bHasError = False
@@ -1555,27 +1668,37 @@ class ConnectionHandler:
                             if remaining:
                                 remaining = self._clean_response_garbage(remaining)
                                 if remaining:
-                                    self.tts.tts_text_queue.put(
+                                    if not self._emit_tts_dto(
                                         TTSMessageDTO(
                                             sentence_id=current_sentence_id,
                                             sentence_type=SentenceType.MIDDLE,
                                             content_type=ContentType.TEXT,
                                             content_detail=remaining,
-                                        )
-                                    )
+                                        ),
+                                        turn_sentence_id=current_sentence_id,
+                                        cancel_event=cancel_event,
+                                    ):
+                                        return False
                             # 写入对话历史
                             da_response = self._clean_response_garbage(da_response)
                             self.tts.store_tts_text(current_sentence_id, da_response)
-                            self.dialogue.put(Message(role="assistant", content=self._sanitize_dialogue_text(da_response)))
+                            if not self._append_dialogue(
+                                Message(role="assistant", content=self._sanitize_dialogue_text(da_response)),
+                                turn_sentence_id=current_sentence_id,
+                                cancel_event=cancel_event,
+                            ):
+                                return False
 
                     if not real_tool_calls:
                         if depth == 0:
-                            self.tts.tts_text_queue.put(
+                            self._emit_tts_dto(
                                 TTSMessageDTO(
                                     sentence_id=current_sentence_id,
                                     sentence_type=SentenceType.LAST,
                                     content_type=ContentType.ACTION,
-                                )
+                                ),
+                                turn_sentence_id=current_sentence_id,
+                                cancel_event=cancel_event,
                             )
                         return
 
@@ -1591,8 +1714,16 @@ class ConnectionHandler:
                 if len(response_message) > 0:
                     streamed_text = "".join(response_message)
                     self.tts.store_tts_text(current_sentence_id, streamed_text)
-                    self.dialogue.put(Message(role="assistant", content=self._sanitize_dialogue_text(streamed_text)))
+                    if not self._append_dialogue(
+                        Message(role="assistant", content=self._sanitize_dialogue_text(streamed_text)),
+                        turn_sentence_id=current_sentence_id,
+                        cancel_event=cancel_event,
+                    ):
+                        return False
                 response_message.clear()
+
+                if self.is_turn_cancelled(current_sentence_id, cancel_event):
+                    return False
 
                 # 收集所有工具调用的 Future
                 futures_with_data = []
@@ -1619,13 +1750,28 @@ class ConnectionHandler:
                 tool_results = []
 
                 for future, tool_call_data, tool_input in futures_with_data:
+                    if self.is_turn_cancelled(current_sentence_id, cancel_event):
+                        for pending_future, _, _ in futures_with_data:
+                            if not pending_future.done():
+                                pending_future.cancel()
+                        self.logger.bind(tag=TAG).info(
+                            f"[TURN CANCELLED] 🛑 Hủy chờ kết quả tool {tool_call_data['name']} vì turn đã bị thay thế (sentence_id={current_sentence_id})"
+                        )
+                        return False
                     try:
                         result = future.result(timeout=tool_call_timeout)
+                        if self.is_turn_cancelled(current_sentence_id, cancel_event):
+                            self.logger.bind(tag=TAG).info(
+                                f"[TURN CANCELLED] 🛑 Bỏ qua kết quả tool {tool_call_data['name']} do turn cũ đã hết hiệu lực (sentence_id={current_sentence_id})"
+                            )
+                            return False
                         tool_results.append((result, tool_call_data))
                         # 使用公共方法上报工具调用结果
                         enqueue_tool_report(self, tool_call_data['name'], tool_input, str(result.result) if result.result else None, report_tool_call=False)
 
                     except Exception as e:
+                        if self.is_turn_cancelled(current_sentence_id, cancel_event):
+                            return False
                         self.logger.bind(tag=TAG).error(
                             f"工具调用超时或异常: {tool_call_data['name']}, 错误: {e}"
                         )
@@ -1637,23 +1783,42 @@ class ConnectionHandler:
                         # 上报工具调用错误
                         enqueue_tool_report(self, tool_call_data['name'], tool_input, str(e), report_tool_call=False)
 
+                if self.is_turn_cancelled(current_sentence_id, cancel_event):
+                    return False
+
                 # 统一处理工具调用结果
                 if tool_results:
-                    self._handle_function_result(tool_results, depth=depth, streamed_text=streamed_text)
+                    self._handle_function_result(
+                        tool_results,
+                        depth=depth,
+                        streamed_text=streamed_text,
+                        sentence_id=current_sentence_id,
+                        cancel_event=cancel_event,
+                    )
+
+        if self.is_turn_cancelled(current_sentence_id, cancel_event):
+            return False
 
         # 存储对话内容
         if len(response_message) > 0:
             text_buff = "".join(response_message)
             self.tts.store_tts_text(current_sentence_id, text_buff)
-            self.dialogue.put(Message(role="assistant", content=self._sanitize_dialogue_text(text_buff)))
+            if not self._append_dialogue(
+                Message(role="assistant", content=self._sanitize_dialogue_text(text_buff)),
+                turn_sentence_id=current_sentence_id,
+                cancel_event=cancel_event,
+            ):
+                return False
 
         if depth == 0:
-            self.tts.tts_text_queue.put(
+            self._emit_tts_dto(
                 TTSMessageDTO(
                     sentence_id=current_sentence_id,
                     sentence_type=SentenceType.LAST,
                     content_type=ContentType.ACTION,
-                )
+                ),
+                turn_sentence_id=current_sentence_id,
+                cancel_event=cancel_event,
             )
             # 使用lambda延迟计算，只有在DEBUG级别时才执行get_llm_dialogue()
             self.logger.bind(tag=TAG).debug(
@@ -1664,7 +1829,16 @@ class ConnectionHandler:
 
         return True
 
-    def _handle_function_result(self, tool_results, depth, streamed_text=""):
+    def _handle_function_result(
+        self,
+        tool_results,
+        depth,
+        streamed_text="",
+        sentence_id=None,
+        cancel_event=None,
+    ):
+        if self.is_turn_cancelled(sentence_id, cancel_event):
+            return
         need_llm_tools = []
         record_tools = []
 
@@ -1680,9 +1854,21 @@ class ConnectionHandler:
                         f"Skipping duplicate TTS for tool {tool_call_data['name']}, already streamed"
                     )
                 else:
-                    self.tts.tts_one_sentence(self, ContentType.TEXT, content_detail=text)
-                    self.tts.store_tts_text(self.sentence_id, text)
-                self.dialogue.put(Message(role="assistant", content=self._sanitize_dialogue_text(text)))
+                    if self.is_turn_cancelled(sentence_id, cancel_event):
+                        return
+                    self.tts.tts_one_sentence(
+                        self,
+                        ContentType.TEXT,
+                        content_detail=text,
+                        sentence_id=sentence_id,
+                    )
+                    self.tts.store_tts_text(sentence_id or self.sentence_id, text)
+                if not self._append_dialogue(
+                    Message(role="assistant", content=self._sanitize_dialogue_text(text)),
+                    turn_sentence_id=sentence_id,
+                    cancel_event=cancel_event,
+                ):
+                    return
             elif result.action == Action.REQLLM:
                 need_llm_tools.append((result, tool_call_data))
             elif result.action == Action.RECORD:
@@ -1710,12 +1896,17 @@ class ConnectionHandler:
                 }
                 for idx, (_, tool_call_data) in enumerate(record_tools)
             ]
-            self.dialogue.put(Message(role="assistant", tool_calls=all_tool_calls))
+            if not self._append_dialogue(
+                Message(role="assistant", tool_calls=all_tool_calls),
+                turn_sentence_id=sentence_id,
+                cancel_event=cancel_event,
+            ):
+                return
 
             # 写入每条工具的执行结果，记录"工具返回了什么"
             for result, tool_call_data in record_tools:
                 text = result.result or ""
-                self.dialogue.put(
+                if not self._append_dialogue(
                     Message(
                         role="tool",
                         tool_call_id=(
@@ -1724,8 +1915,11 @@ class ConnectionHandler:
                             else tool_call_data["id"]
                         ),
                         content=text,
-                    )
-                )
+                    ),
+                    turn_sentence_id=sentence_id,
+                    cancel_event=cancel_event,
+                ):
+                    return
 
             # 用固定文本作为最终回复，补全标准三段式，保证下一条消息是 user 而非接 tool
             response_parts = []
@@ -1734,7 +1928,12 @@ class ConnectionHandler:
                 if resp:
                     response_parts.append(resp)
             if response_parts:
-                self.dialogue.put(Message(role="assistant", content=self._sanitize_dialogue_text(", ".join(response_parts))))
+                if not self._append_dialogue(
+                    Message(role="assistant", content=self._sanitize_dialogue_text(", ".join(response_parts))),
+                    turn_sentence_id=sentence_id,
+                    cancel_event=cancel_event,
+                ):
+                    return
 
         if need_llm_tools:
             all_tool_calls = [
@@ -1753,12 +1952,17 @@ class ConnectionHandler:
                 }
                 for idx, (_, tool_call_data) in enumerate(need_llm_tools)
             ]
-            self.dialogue.put(Message(role="assistant", tool_calls=all_tool_calls))
+            if not self._append_dialogue(
+                Message(role="assistant", tool_calls=all_tool_calls),
+                turn_sentence_id=sentence_id,
+                cancel_event=cancel_event,
+            ):
+                return
 
             for result, tool_call_data in need_llm_tools:
                 text = result.result
                 if text is not None and len(text) > 0:
-                    self.dialogue.put(
+                    if not self._append_dialogue(
                         Message(
                             role="tool",
                             tool_call_id=(
@@ -1767,10 +1971,13 @@ class ConnectionHandler:
                                 else tool_call_data["id"]
                             ),
                             content=text,
-                        )
-                    )
+                        ),
+                        turn_sentence_id=sentence_id,
+                        cancel_event=cancel_event,
+                    ):
+                        return
 
-            self.chat(None, depth=depth + 1)
+            self.chat(None, depth=depth + 1, sentence_id=sentence_id, cancel_event=cancel_event)
 
     def _report_worker(self):
         """聊天记录上报工作线程"""
@@ -1970,6 +2177,20 @@ class ConnectionHandler:
 
         self.logger.bind(tag=TAG).debug("All audio states reset.")
 
+    def drain_asr_audio_queue(self) -> int:
+        """Xả sạch các gói PCM tồn đọng trong asr_audio_queue và trả về số gói đã xả."""
+        q = getattr(self, "asr_audio_queue", None)
+        if not isinstance(q, queue.Queue):
+            return 0
+        drained = 0
+        while True:
+            try:
+                q.get_nowait()
+                drained += 1
+            except queue.Empty:
+                break
+        return drained
+
     def chat_and_close(self, text):
         """Chat with the user and then close the connection"""
         try:
@@ -2072,10 +2293,12 @@ class ConnectionHandler:
         return raw
 
     @staticmethod
-    def _clean_response_garbage(text):
+    def _clean_response_garbage(text, strip_trailing_whitespace: bool = True):
         """清理 response 中可能泄漏的 JSON 闭合符号。
         模型有时会在 response 内容中生成 JSON 闭合字符（如 ）"}} 或 '})，
         这些不是故事内容的一部分，需要去除。
+        Khi đang stream giữa chừng (strip_trailing_whitespace=False), phải giữ nguyên dấu cách cuối chunk
+        để tránh làm dính hai từ liền kề nhau.
         """
         if not text:
             return text
@@ -2089,9 +2312,10 @@ class ConnectionHandler:
                 continue
             cleaned.append(line)
         result = '\n'.join(cleaned)
-        # 清理末尾残留的 JSON 闭合符号
-        result = re.sub(r'["\'}\]]+$', '', result.rstrip()).rstrip()
-        return result
+        if strip_trailing_whitespace:
+            # 清理末尾残留的 JSON 闭合符号
+            return re.sub(r'["\'}\]]+$', '', result.rstrip()).rstrip()
+        return re.sub(r'["\'}\]]+$', '', result)
 
     @staticmethod
     def _sanitize_dialogue_text(text: str) -> str:

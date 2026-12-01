@@ -24,6 +24,14 @@ async def handleAudioMessage(conn: "ConnectionHandler", pcm_frame):
             await handleAbortMessage(conn)
     # 设备长时间空闲检测，用于say goodbye
     await no_voice_close_connect(conn, have_voice)
+    # Khi đang trong trạng thái speaking nửa song công (không bật AEC liên tục / không ở realtime),
+    # bỏ qua gói audio trễ còn sót để tránh VAD dựng lượt hỏi giả khi thiết bị đã tắt mic.
+    if (
+        getattr(conn, "client_is_speaking", False) is True
+        and getattr(conn, "client_aec", False) is False
+        and getattr(conn, "client_listen_mode", "auto") != "realtime"
+    ):
+        return
     # 接收音频
     await conn.asr.receive_audio(conn, pcm_frame, have_voice)
 
@@ -87,6 +95,11 @@ async def startToChat(conn: "ConnectionHandler", text):
 
     # 意图未被处理，继续常规聊天流程，使用实际文本内容
     await send_stt_message(conn, actual_text)
+
+    # Đảm bảo hủy triệt để turn chat trước (nếu còn đang chờ MCP/LLM) trước khi mở turn mới
+    cancel_fn = getattr(conn, "cancel_active_turn", None)
+    if callable(cancel_fn):
+        cancel_fn()
 
     # 准备开始新会话
     conn.client_abort = False

@@ -82,6 +82,10 @@ class TTSProviderBase(ABC):
         # 流式滑动窗口：待匹配的缓存文本
         self._pending_prefix = ""
         self.tts_text_buff = []
+        self.current_sentence_id = None
+        self.processed_chars = 0
+        self.tts_stop_request = False
+        self.is_first_sentence = True
         self.punctuations = (
             "。",
             ".",
@@ -381,17 +385,22 @@ class TTSProviderBase(ABC):
                 if self.conn.client_abort:
                     logger.bind(tag=TAG).info("收到打断信息，终止TTS文本处理线程")
                     continue
-                # 过滤旧消息：检查sentence_id是否匹配
-                if message.sentence_id != self.conn.sentence_id:
+                # 过滤旧消息：检查sentence_id是否匹配当前有效会话句ID
+                if not message.sentence_id or message.sentence_id != getattr(self.conn, "sentence_id", None):
                     continue
                 if message.sentence_type == SentenceType.FIRST:
                     self.current_sentence_id = message.sentence_id
                     self.tts_stop_request = False
                     self.processed_chars = 0
                     self.tts_text_buff = []
+                    self._pending_prefix = ""
                     self.is_first_sentence = True
                     self.tts_audio_first_sentence = True
-                elif ContentType.TEXT == message.content_type:
+                    continue
+                # Chỉ xử lý TEXT / FILE / LAST nếu thuộc đúng sentence đã được mở bởi FIRST hợp lệ
+                if message.sentence_id != getattr(self, "current_sentence_id", None):
+                    continue
+                if ContentType.TEXT == message.content_type:
                     self.tts_text_buff.append(message.content_detail)
                     segment_text = self._get_segment_text()
                     if segment_text:
@@ -438,6 +447,10 @@ class TTSProviderBase(ABC):
 
                 if self.conn.client_abort:
                     logger.bind(tag=TAG).debug("收到打断信号，跳过当前音频数据")
+                    enqueue_text, enqueue_audio = None, []
+                    continue
+
+                if sentence_id is not None and sentence_id != getattr(self.conn, "sentence_id", None):
                     enqueue_text, enqueue_audio = None, []
                     continue
 

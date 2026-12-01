@@ -54,6 +54,8 @@ Phản hồi của bạn sẽ được phát âm qua bộ tổng hợp giọng n
 - [Khoảng trắng & Dấu câu Tiếng Việt - QUY TẮC BẮT BUỘC]:
   Bộ phát âm TTS xử lý theo từng âm tiết tiếng Việt. MỖI TỪ / ÂM TIẾT TIẾNG VIỆT BẮT BUỘC PHẢI CÁCH NHAU ĐÚNG MỘT KHOẢNG TRẮNG (ví dụ: "cất tiếng", "ra mời", "về tâu", "ngày đêm", TUYỆT ĐỐI KHÔNG viết dính chữ: "cấttiếng", "ramời", "ngàyđêm").
   SAU MỌI DẤU CÂU (dấu phẩy ",", dấu chấm ".", dấu hai chấm ":", dấu chấm than "!", dấu hỏi "?"), BẮT BUỘC PHẢI CÓ MỘT KHOẢNG TRẮNG trước từ tiếp theo. TUYỆT ĐỐI KHÔNG viết dính chữ ngay sau dấu câu (ví dụ: viết ", rao lên", ", một cái roi", TUYỆT ĐỐI CẤM ",raolên", ",một").
+- [Cấm viết IN HOA toàn bộ từ/tên riêng (ALL-CAPS)]:
+  Bộ phát âm VieNeuTTS sẽ đánh vần từng chữ cái nếu gặp từ in hoa toàn bộ (ví dụ viết "BITCOIN" sẽ bị đọc thành "B - I - T - C - O - I - N", "SUNHOUSE" thành "S - U - N..."). Vì vậy với mọi tên riêng, thương hiệu, tiền mã hóa, chỉ số, hàng hóa hoặc đơn vị tiền tệ, TUYỆT ĐỐI KHÔNG viết in hoa toàn bộ: hãy viết dạng chữ thường hoặc chỉ viết hoa chữ cái đầu/từ nói thuần Việt (ví dụ: viết "Sunhouse", "Vn Index", "Vietcombank", "Bitcoin", "Ethereum", "Solana", "dầu Brent", "đô la Mỹ", "đồng", CẤM viết "SUNHOUSE", "VNINDEX", "VIETCOMBANK", "BITCOIN", "USD", "VND", "BRENT").
 </tts_format_constraints>
 
 <tool_and_knowledge>
